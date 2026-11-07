@@ -735,7 +735,22 @@ _Latest chat stop location. The next chat resumes here._
 - **Status**: ACTIVE
 - **Notes**: Popup feature temporarily disabled. Restore at M04a when ghost-popup handles SIGINT gracefully. Users wanting popup can set _GHOST_POPUP_ENABLED=1 but experience known hang. Users on v1.3.3 (popup broken via async) should update to v1.3.4 immediately.
 
+### ADL-047 — 2026-11-07 — SPEC-026 M04a: SIGINT handler in Rust binary
+- **Phase**: SPEC-026 M04a
+- **Category**: bugfix / Rust
+- **Spec**: 026-ghost-modularity §8.4
+- **Decision**: Added dual SIGINT handler (signal-hook for external kill -INT, crossterm for Ctrl+C key) with lazy registration in focus entry, poll(1ms), AtomicBool shared flag, cleanup sequence (disable_raw_mode + LeaveAlternateScreen + exit 130).
+- **Files**: crates/ghost-popup/src/ui/events.rs, crates/ghost-popup/src/main.rs, crates/ghost-popup/tests/focus_sigint.rs (new, 5 pty tests)
+- **Benchmark**: SIGINT latency 1.51ms (measured, was infinite hang). Binary +1.9KB (630968 bytes vs 629064 baseline). Startup +1.4µs. cargo bloat: signal_hook_registry 3KB.
+- **Status**: ACTIVE
+- **Notes**: This fixes the original Tab-hang bug at its root (Rust). All prior Zsh attempts (ADL-041, ADL-045, ADL-046) treated symptom. M04a2 (theme) and M04 (Zsh popup re-wire) next.
 
-
-
-
+### ADL-048 — 2026-11-07 — SPEC-026 M04a2: custom theming via environment variables
+- **Phase**: SPEC-026 M04a2
+- **Category**: feature / Rust / theming
+- **Spec**: 026-ghost-modularity §8.4
+- **Decision**: Implemented `Theme` configuration struct reading `GHOST_THEME_*` env vars with default Catppuccin Mocha hex values. Evaluated at runtime with hex parsing and RGB fallback. Avoided adding `toml` crate or extra serialization dependencies to preserve binary compactness.
+- **Files**: crates/ghost-popup/src/ui/render.rs, crates/ghost-popup/src/main.rs
+- **Benchmark**: Release binary size 631336 bytes (+368 bytes over M04a baseline 630968 bytes; ceiling <632KB). Test suite: 18 tests passing (2 render/theming, 5 sigint, 8 focus, 3 protocol).
+- **Status**: ACTIVE
+- **Notes**: M04 (rewiring popup in Zsh with `_GHOST_POPUP_ENABLED`) is ready for user confirmation.

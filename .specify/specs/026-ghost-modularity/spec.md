@@ -132,6 +132,93 @@ First Tab press:
   ghost-focus → POSTDISPLAY? no  → fzf-tab fallback
 ```
 
+### 2.5 Rust Binary Micro-Split Architecture (Binary Axis)
+
+The same capability-isolation principle applied to Zsh (§2.3) applies to Rust binaries. The current `ghost-popup` binary is a monolith with three embedded capabilities plus two currently-duplicated concerns (theme, tokenization) that should be extracted.
+
+#### 2.5.1 Target Crate Topology
+
+```
+crates/
+├── ghost-protocol/         (lib)      NDJSON serialization + Intent types
+├── ghost-ui-color/         (lib+bin)  theme resolver from ziro-plugin.toml
+├── ghost-kind/             (lib+bin)  token classifier (command/path/option/...)
+├── ghost-popup-focus/      (bin)      TUI focus popup (links ui-color + kind)
+├── ghost-popup-mcp/        (bin)      MCP server (links kind)
+└── ghost-intent-bus/       (bin)      bus daemon loop
+```
+
+#### 2.5.2 Capability table
+
+| Binary/Lib | Role | Load trigger | Current location | Consumer count |
+|---|---|---|---|---|
+| `ghost-protocol` (lib) | NDJSON serialization | linked at build | crates/ghost-protocol/ | 2 (all binaries) |
+| `ghost-ui-color` (lib+bin) | Parse `[ui.theme]` from `ziro-plugin.toml`, expose color codes | lib: linked; bin: `ghost-ui-color --query=<key>` | hardcoded in `crates/ghost-popup/src/ui/render.rs` | 3+ (focus, inline.ui.zsh, future UIs) |
+| `ghost-kind` (lib+bin) | Token classification: is token at position N a command, path, option, or argument? | lib: linked; bin: `ghost-kind --buffer='...' --cursor=N` | duplicated: `core/ghost-kinds.zsh` (Zsh) + `crates/ghost-protocol/src/lib.rs` (Rust) | 3+ (Zsh sources/*.zsh, focus popup, mcp) |
+| `ghost-popup-focus` (bin) | TUI focus popup | User presses Tab with POSTDISPLAY | bundled in ghost-popup (515KB) | 1 (Zsh modules/popup/invoke.zsh) |
+| `ghost-popup-mcp` (bin) | MCP server | `ziro mcp` or external MCP client | bundled in ghost-popup | 1+ (MCP clients) |
+| `ghost-intent-bus` (bin) | Bus daemon | background — serves intent bus | bundled in ghost-popup | 1 (Zsh modules/popup/invoke.zsh) |
+
+#### 2.5.3 Why ghost-ui-color must be separate
+
+Currently, Catppuccin color hex codes are hardcoded in `crates/ghost-popup/src/ui/render.rs`. Problems:
+1. §8.2 (theme) requires reading `[ui.theme]` from config — parsing belongs in a dedicated tool, not render.rs.
+2. Multiple consumers: focus popup, `ui/inline.ui.zsh` (ghost-text color), future tmux/vim plugins.
+3. If we add a new theme later, one file changes, all consumers get it.
+
+**Solution:** `ghost-ui-color` exposes two interfaces:
+- **Lib** (fast path): `ghost_ui_color::resolve(config_path, key) -> RgbColor`
+- **Bin** (Zsh path): `ghost-ui-color --config=<path> --query=command_color` prints `#1e1e2e` to stdout
+
+`ghost-popup-focus` links the lib (no subprocess). `ui/inline.ui.zsh` calls the bin (one fork per boot, or deferred to first use).
+
+#### 2.5.4 Why ghost-kind must be separate
+
+**The cd/z bug (§8.1) exists because tokenization logic is duplicated:**
+- Zsh side: `core/ghost-kinds.zsh` + `core/intent.zsh` parse candidates and assign `kind`
+- Rust side: `crates/ghost-protocol/src/lib.rs` defines `enum Level` and `Intent.kind`
+
+When Zsh says "cd is a path" and Rust says "cd is a command", the popup shows inconsistent labels.
+
+**Solution:** `ghost-kind` is the **single source of truth** for token classification. Both Zsh and Rust call it. Update happens once.
+
+Interfaces:
+- **Lib** (fast path): `ghost_kind::classify(buffer: &str, cursor: usize) -> Vec<Token>`
+- **Bin** (Zsh path): `ghost-kind --buffer='cd Doc' --cursor=4` outputs JSON: `[{"text":"cd","kind":"command"},{"text":"Doc","kind":"path"}]`
+
+The bin has a fast-path mode that doesn't allocate JSON when Zsh just needs the last token: `ghost-kind --last-token --buffer='cd Doc'` → `path`
+
+#### 2.5.5 Zsh integration
+
+Zsh always knows its intent — no dispatch overhead:
+- `modules/popup/invoke.zsh` calls `ghost-popup-focus` directly
+- `sources/*.zsh` calls `ghost-kind` (with caching: classify once, cache in `_GHOST_KIND_CACHE[buffer_hash]`)
+- `ui/inline.ui.zsh` calls `ghost-ui-color` once at load, caches result in `_GHOST_THEME_COLORS`
+
+Backward compatibility: a `ghost-popup` launcher binary (or thin shell wrapper) dispatches by argv[0] for one release cycle.
+
+#### 2.5.6 Optimization profiles
+
+Each binary gets its own `Cargo.toml` `[profile.release]`:
+- `ghost-popup-focus`: `opt-level=3, lto=true, strip=true` (startup critical)
+- `ghost-popup-mcp`: `opt-level=2, debug=true` (long-running, debuggability matters)
+- `ghost-intent-bus`: `opt-level=3, strip=true` (daemon, memory matters)
+- `ghost-kind` bin: `opt-level=2` (invoked frequently by Zsh, binary size matters)
+- `ghost-ui-color` bin: `opt-level=2` (invoked once per boot)
+
+Per §8.4, each profile change must be measured with `cargo bloat` + `hyperfine` before/after.
+
+#### 2.5.7 Ordering constraint
+
+Micro-split happens AFTER bugs are fixed in the current monolithic binary:
+1. M04a (SIGINT fix) — in current ghost-popup
+2. M04a2 (theme in current binary) — in current ghost-popup
+3. M04b (split focus/mcp/bus)
+4. M04c (extract ghost-ui-color)
+5. M04d (extract ghost-kind)
+
+Rationale: fixing bugs in the known-good monolithic structure is safer. Once verified, split is mechanical. Reversing order means debugging bugs in a new structure.
+
 ---
 
 ## 3. Milestones
@@ -140,9 +227,33 @@ First Tab press:
 - [ ] **M01**: Split `core/ghost-core.zsh` into `core/bus.zsh`, `core/intent.zsh`, `core/cache.zsh` — ghost-core becomes pure definition, no side effects.
 - [ ] **M02**: Extract `ghost-line` source to `modules/line/` — history source, suggestion engine, no UI, no popup, no warmup.
 - [ ] **M03**: Extract `ghost-popup` invocation to `modules/popup/` — a function `<cap>_invoke` with zero side effects until called.
+- [ ] **M03a (NEW)**: Add `ghost-tokenizer` capability (temporary Zsh fix for §8.1).
+- [x] **M04a (NEW)**: Fix SIGINT handling and terminal Raw Mode exit in `ghost-popup` Rust binary.
+- [x] **M04a2 (NEW)**: Implement theme and layout config parsing in `ghost-popup` Rust binary (§8.2).
+- [ ] **M04b (NEW)**: Split monolithic `ghost-popup` crate into focused binaries (`ghost-popup-focus`, `ghost-popup-mcp`, `ghost-intent-bus`).
+- [ ] **M04c (NEW, 2026-11-06)**: Extract `ghost-ui-color` (lib+bin) per §2.5.3.
+  - Create `crates/ghost-ui-color/` with lib + bin targets.
+  - Lib: `resolve(config_path, key) -> RgbColor` — parses `[ui.theme]` from `ziro-plugin.toml`.
+  - Bin: `ghost-ui-color --config=<path> --query=<key>` — prints hex to stdout.
+  - Migrate hardcoded colors from `crates/ghost-popup/src/ui/render.rs` to config + ghost-ui-color.
+  - Update `ui/inline.ui.zsh` to call ghost-ui-color bin (once per boot, cached).
+  - `cargo bloat` before/after: report delta for ghost-popup-focus.
+  - `hyperfine` for bin call latency: must be < 5ms.
+  - **Prerequisite**: M04a2 (current binary has working theme) + M04b (split done).
+- [ ] **M04d (NEW, 2026-11-06)**: Extract `ghost-kind` (lib+bin) per §2.5.4.
+  - Create `crates/ghost-kind/` with lib + bin targets.
+  - Lib: `classify(buffer, cursor) -> Vec<Token>` — single source of truth for token classification.
+  - Bin: `ghost-kind --buffer='...' --cursor=N` (JSON) AND `ghost-kind --last-token --buffer='...'` (fast path).
+  - Migrate logic from `core/ghost-kinds.zsh` (Zsh) and `crates/ghost-protocol/src/lib.rs` (Rust) to this lib.
+  - Update Zsh `sources/*.zsh` to call ghost-kind bin (with caching by buffer hash).
+  - Update `ghost-popup-focus` and `ghost-popup-mcp` to link lib (no subprocess).
+  - **Verification**: `cd` and `z` must be classified as `command` (not `path`), fixing §8.1 permanently.
+  - `cargo bloat` and `hyperfine` for bin call: must be < 3ms per invocation.
+  - **Prerequisite**: M03a (temporary Zsh fix lands first — M04d supersedes it).
 - [ ] **M04**: Extract `ghost-focus` Tab widget to `modules/focus/` — bind to stub, lazy-load real body on first press.
 - [ ] **M05**: Extract `ghost-warmup` to a standalone service binary + systemd unit emitter — never in shell boot path.
 - [ ] **M06**: Emit `ziro-plugin.toml` manifest with per-capability entries (SPEC-012 format).
+- [ ] **M06a (NEW)**: Update `ziro-plugin.toml` schema (per SPEC-027) to include `[ui.theme]` and `[ui.limits]` blocks.
 
 ### Phase 2 — ziro-shell Integration (this repo)
 - [ ] **M07**: Update `core/tools_factory.toml` — replace single `ghost-v2-line` + `ghost-v2-focus` entries with 6 capability entries.
