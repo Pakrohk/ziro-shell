@@ -412,24 +412,43 @@ description = "Metrics and JSON telemetry logger"
 
 
 def render_defer_core(defer_root: Path, eager_modules: list[str]) -> str:
-    """Render Section 1: Ultra-Minimal Queue Shim (SPEC-025 M02)."""
+    """Render Section 1: Ultra-Minimal Queue Shim (SPEC-025 M02).
+
+    Invariants (regression: `_ziro_defer_run` not found / FUNCNEST recursion):
+      * The shim never calls a function it does not define itself; the real
+        runtime (a local micro-module loader.zsh if present, else the tracked
+        ziro-defer.plugin.zsh) replaces `ziro-defer` when sourced, and queued
+        calls are replayed through it. loader.zsh is NOT tracked in git, so the
+        plugin entrypoint must always work as the fallback.
+      * `_ZIRO_DEFER_LOADED` is owned by the real runtime. The shim latches on
+        `_ZIRO_DEFER_SHIM_DONE` and only sets `_ZIRO_DEFER_LOADED=1` after the
+        runtime is present; loader.zsh itself does not set it, and setting it
+        before the source would trip the plugin's idempotency guard.
+      * The shim precmd hook has its own name, so it can never recurse into itself.
+    """
     return f"""# --- Section 1: Defer minimal core (queue shim) ---
-typeset -g _ZIRO_DEFER_ROOT="{defer_root}" _ZIRO_DEFER_LOADED=0
-typeset -ga _ZIRO_DEFER_QUEUE=()
-ziro-defer() {{ (( _ZIRO_DEFER_LOADED )) && _ziro_defer_run "$@" || _ZIRO_DEFER_QUEUE+=("$*"); }}
+typeset -g _ZIRO_DEFER_ROOT="{defer_root}"; typeset -gi _ZIRO_DEFER_SHIM_DONE=0; typeset -ga _ZIRO_DEFER_QUEUE=()
+ziro-defer() {{ _ZIRO_DEFER_QUEUE+=("${{(j: :)${{(@q)@}}}}"); }}
 _ziro_defer_flush() {{
-  (( _ZIRO_DEFER_LOADED )) && return 0
-  _ZIRO_DEFER_LOADED=1
-  local l="${{_ZIRO_DEFER_ROOT}}/loader.zsh"
-  [[ -r "$l" ]] && source "$l"
-  (( $#_ZIRO_DEFER_QUEUE )) && for _c in "${{_ZIRO_DEFER_QUEUE[@]}}"; do eval "_ziro_defer_run $_c"; done
+  (( _ZIRO_DEFER_SHIM_DONE )) && return 0
+  _ZIRO_DEFER_SHIM_DONE=1; local _f _c
+  for _f in "${{_ZIRO_DEFER_ROOT}}/loader.zsh" "${{_ZIRO_DEFER_ROOT}}/ziro-defer.plugin.zsh"; do
+    [[ -r "$_f" ]] && source "$_f"; (( $+functions[_ziro_defer_core_dispatch_stage] )) && break
+  done
+  (( $+functions[_ziro_defer_core_dispatch_stage] )) && _ZIRO_DEFER_LOADED=1
+  add-zsh-hook -d precmd _ziro_defer_shim_precmd 2>/dev/null
+  (( $+functions[_ziro_defer_core_dispatch_stage] )) || print -ru2 -- "ziro: defer runtime not found in ${{_ZIRO_DEFER_ROOT}} (run: ziro sync)"
+  (( $+functions[_ziro_defer_core_dispatch_stage] )) && for _c in "${{_ZIRO_DEFER_QUEUE[@]}}"; do eval "ziro-defer $_c"; done
   _ZIRO_DEFER_QUEUE=()
 }}
 _ziro_defer_flush_stage5() {{ _ziro_defer_flush; }}
 ziro-defer-bind-widget() {{ local k="$1"; shift; local w="_ziro_bw_${{RANDOM}}_${{RANDOM}}"; eval "${{w}}() {{ eval \\"${{*}}\\" }}"; zle -N "$w" && bindkey "$k" "$w"; }}
 ziro-defer-dispatch() {{ _ziro_defer_flush; (( $+functions[_ziro_defer_core_dispatch_stage] )) && _ziro_defer_core_dispatch_stage "$@"; }}
-_ziro_defer_core_hooks_install() {{ autoload -Uz add-zsh-hook 2>/dev/null; add-zsh-hook precmd _ziro_defer_core_dispatch_precmd; }}
-_ziro_defer_core_dispatch_precmd() {{ _ziro_defer_flush; (( $+functions[_ziro_defer_core_dispatch_precmd] )) && _ziro_defer_core_dispatch_precmd "$@"; }}"""
+_ziro_defer_shim_precmd() {{
+  local -i _was=_ZIRO_DEFER_SHIM_DONE; _ziro_defer_flush
+  (( _was || ! $+functions[_ziro_defer_core_dispatch_precmd] )) || _ziro_defer_core_dispatch_precmd
+}}
+_ziro_defer_core_hooks_install() {{ autoload -Uz add-zsh-hook 2>/dev/null; add-zsh-hook precmd _ziro_defer_shim_precmd; }}"""
 
 
 def _shell_path(p: str) -> str:
