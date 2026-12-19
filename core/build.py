@@ -612,8 +612,26 @@ def render_deferred_section(tools: list[dict[str, Any]]) -> str:
 _ziro_ghost_wrap_tab() {
   if (( $+functions[_ghost_focus_widget] )) && [[ -z "${ZIRO_GHOST_FOCUS_WRAPPED:-}" ]]; then
     typeset -g ZIRO_GHOST_FOCUS_WRAPPED=1
+
+    # Break fzf-tab recursion: if ziro-ghost bound ^I before fzf-tab loaded,
+    # fzf-tab captured _ghost_focus_widget as its fallback (_ftb_orig_widget).
+    # Redirect that fallback to real expand-or-complete before re-wrapping.
+    if [[ "${_ftb_orig_widget:-}" == "_ghost_focus_widget" ]]; then
+      typeset -g _ftb_orig_widget=expand-or-complete
+      if (( ! $+widgets[.fzf-tab-orig-expand-or-complete] )); then
+        zle -C .fzf-tab-orig-expand-or-complete .expand-or-complete _main_complete 2>/dev/null || true
+      fi
+    fi
+
     _ghost_focus_widget() {
       emulate -L zsh; setopt zle
+
+      # Re-entrancy guard against nested widget recursion (FUNCNEST)
+      if (( ${_ziro_ghost_focus_active:-0} )); then
+        zle expand-or-complete
+        return 0
+      fi
+      local -i _ziro_ghost_focus_active=1
 
       # Popup disabled — fall through to fzf-tab / standard completion
       if (( ! _GHOST_POPUP_ENABLED )); then
