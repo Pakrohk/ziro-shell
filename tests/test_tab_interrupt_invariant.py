@@ -64,6 +64,20 @@ def test_no_binary_spawn_when_disabled():
 
 
 @pytest.mark.unit
+def test_ghost_focus_widget_breaks_fzf_tab_recursion():
+    """_ziro_ghost_wrap_tab must prevent _ghost_focus_widget <-> fzf-tab FUNCNEST recursion."""
+    build_file = Path(__file__).resolve().parent.parent / "core" / "build.py"
+    content = build_file.read_text(encoding="utf-8")
+    start = content.find("_ziro_ghost_wrap_tab() {")
+    end = content.find("zle -N _ghost_focus_widget", start)
+    assert start != -1 and end != -1, "_ziro_ghost_wrap_tab block not found"
+    wrapper = content[start:end]
+    assert '_ftb_orig_widget' in wrapper
+    assert '.fzf-tab-orig-expand-or-complete' in wrapper
+    assert '_ziro_ghost_focus_active' in wrapper
+
+
+@pytest.mark.unit
 def test_precmd_renders_starship():
     """Starship prompt must be pre-rendered in precmd hook."""
     boot_file = Path.home() / ".cache" / "ziro" / "ziro-boot.zsh"
